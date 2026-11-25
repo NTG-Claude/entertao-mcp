@@ -181,9 +181,7 @@ class FakeGammaAdapter:
         body: bytes,
         receiver_ss58: str,
     ) -> dict[str, str]:
-        self.sign_calls.append(
-            {"method": method, "path": path, "body": body, "receiver_ss58": receiver_ss58}
-        )
+        self.sign_calls.append({"method": method, "path": path, "body": body, "receiver_ss58": receiver_ss58})
         return {
             "X-Bittensor-Version": "1",
             "X-Bittensor-Hotkey": self.hotkey_ss58,
@@ -200,14 +198,69 @@ def _make_settings(
     max_mint_usd: Decimal = Decimal("2.00"),
     daily_cap_usd: Decimal = Decimal("5.00"),
     auto_mint: bool = False,
+    allowed_netuids: frozenset[int] = frozenset({22}),
+    **overrides: Any,
 ) -> Settings:
     return Settings(
         bt_network=bt_network,  # type: ignore[arg-type]
         max_mint_usd=max_mint_usd,
         daily_cap_usd=daily_cap_usd,
         auto_mint=auto_mint,
+        allowed_netuids=allowed_netuids,
         usage_log_path=tmp_path / "usage.jsonl",
+        **overrides,
     )
+
+
+ALICE = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+BOB = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+
+
+def _deposit(
+    *,
+    balance: str = "5.00",
+    spendable: str = "5.00",
+    cap: str | None = "5.00",
+) -> GammaDeposit:
+    return GammaDeposit(
+        netuid=22,
+        hotkey=ALICE,
+        coldkey=BOB,
+        balance_gamma=Decimal(balance),
+        daily_spend_cap_gamma=None if cap is None else Decimal(cap),
+        spendable_gamma=Decimal(spendable),
+    )
+
+
+def _call_adapter(**kwargs: Any) -> FakeGammaAdapter:
+    """Adapter whose on-chain deposit is funded and capped within local limits (passes M4)."""
+    kwargs.setdefault("deposit", _deposit())
+    return FakeGammaAdapter(**kwargs)
+
+
+def _op(
+    path: str,
+    *,
+    method: str = "POST",
+    operation_id: str | None = "op",
+    safety: str | None = "compute",
+    completeness: str | None = "complete",
+    auto_executable: bool = True,
+) -> ManifestOperation:
+    return ManifestOperation(
+        method=method,
+        path=path,
+        operation_id=operation_id,
+        safety=safety,
+        completeness=completeness,
+        auto_executable=auto_executable,
+    )
+
+
+DEFAULT_OPERATIONS = [
+    _op("/desearch/ai/search", operation_id="ai_search"),
+    _op("/v1/search", operation_id="v1_search"),
+]
 
 
 def _sample_manifest(
@@ -218,6 +271,8 @@ def _sample_manifest(
     allowed_hosts: list[str] | None = None,
     service_hotkey: str | None = "5CUu1QhvrfyMDBELUPJLt4c7uJFbi7TKqDHkS1Zz41oD4dyP",
     signature_scheme: str | None = "btauth/1",
+    mode: str | None = "btauth_signed",
+    link: str | None = "same_endpoint",
     network: str = "test",
     executable: bool = True,
     operations: list[ManifestOperation] | None = None,
@@ -237,7 +292,7 @@ def _sample_manifest(
             )
         ],
         allowed_https_hosts=allowed_hosts if allowed_hosts is not None else ["api.desearch.ai"],
-        operations=operations or [],
+        operations=DEFAULT_OPERATIONS if operations is None else operations,
         gamma_requirements=(
             [
                 GammaRequirement(
@@ -245,6 +300,8 @@ def _sample_manifest(
                     network=network,
                     service_hotkey=service_hotkey,
                     signature_scheme=signature_scheme,
+                    mode=mode,
+                    link=link,
                 )
             ]
             if service_hotkey is not None
@@ -341,9 +398,7 @@ async def test_spend_cap_enforces_cumulative_daily_cap_across_mints(tmp_path: Pa
     assert adapter.execute_calls[0]["daily_spend_cap_gamma"] == Decimal("3.00")
 
     with pytest.raises(SpendLimitExceededError, match="ENTERTAO_DAILY_CAP_USD"):
-        await check_or_fund_gamma(
-            netuid=22, target_usd="1.50", settings=settings, adapter=adapter, audit_log=audit_log
-        )
+        await check_or_fund_gamma(netuid=22, target_usd="1.50", settings=settings, adapter=adapter, audit_log=audit_log)
     assert len(adapter.execute_calls) == 1
 
     res3 = await check_or_fund_gamma(
@@ -475,7 +530,7 @@ async def test_existing_deposit_with_different_onchain_cap_omits_cap_arg(tmp_pat
         hotkey="5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
         coldkey="5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
         balance_gamma=Decimal("0.50"),
-        daily_spend_cap_gamma=Decimal("10.00"),
+        daily_spend_cap_gamma=Decimal("3.00"),
         spendable_gamma=Decimal("0.50"),
     )
     adapter = FakeGammaAdapter(deposit=existing)
@@ -781,7 +836,7 @@ async def test_h1_pinned_dns_backend_connects_only_to_validated_ip() -> None:
 
 
 async def test_h2_network_isolation_and_manifest_enforcement(tmp_path: Path) -> None:
-    adapter = FakeGammaAdapter()
+    adapter = _call_adapter()
     audit_log = UsageAuditLog(tmp_path / "usage.jsonl")
     test_settings = _make_settings(tmp_path, bt_network="test")
     finney_settings = _make_settings(tmp_path, bt_network="finney")
@@ -832,9 +887,7 @@ async def test_h2_network_isolation_and_manifest_enforcement(tmp_path: Path) -> 
         )
 
     # Operation allowlist enforced when operations are present
-    ops_manifest = _sample_manifest(
-        operations=[ManifestOperation(method="POST", path="/desearch/items/{id}")]
-    )
+    ops_manifest = _sample_manifest(operations=[_op("/desearch/items/{id}", operation_id="get_item")])
     with pytest.raises(ProviderCallError, match=r"not declared in manifest\.operations"):
         await call_gamma_service(
             manifest=ops_manifest,
@@ -910,7 +963,7 @@ def test_m2_registry_client_disables_trust_env(monkeypatch: pytest.MonkeyPatch) 
 
 async def test_call_gamma_service_does_not_follow_redirects_and_caps_response_size(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
-    adapter = FakeGammaAdapter()
+    adapter = _call_adapter()
     audit_log = UsageAuditLog(settings.usage_log_path)
     manifest = _sample_manifest()
 
@@ -1042,7 +1095,7 @@ async def test_h4_mcp_tool_handlers_redact_secrets_from_unhandled_exceptions(tmp
 
 async def test_audit_log_contains_zero_secrets_or_payloads(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
-    adapter = FakeGammaAdapter()
+    adapter = _call_adapter()
     audit_log = UsageAuditLog(settings.usage_log_path)
     manifest = _sample_manifest()
 
@@ -1080,10 +1133,12 @@ async def test_audit_log_contains_zero_secrets_or_payloads(tmp_path: Path) -> No
     assert "provider-echo-secret" not in log_contents
     assert ("de" * 64) not in log_contents
 
-    record = json.loads(log_contents.strip())
-    assert record["event"] == "call_gamma_service"
-    assert record["service_id"] == "desearch"
-    assert record["status"] == "http_200"
+    records = [json.loads(line) for line in log_contents.splitlines()]
+    assert [r["status"] for r in records] == ["dispatched", "http_200"]
+    assert all(r["event"] == "call_gamma_service" and r["service_id"] == "desearch" for r in records)
+    assert result.untrusted_content is True
+    assert "untrusted" in result.notice
+    assert result.warnings == []
 
     if os.name != "nt":
         mode = stat.S_IMODE(settings.usage_log_path.stat().st_mode)
@@ -1118,9 +1173,7 @@ async def test_h5_m5_m7_bittensor_adapter_sdk_edge_cases(tmp_path: Path, monkeyp
     _silence_bittensor_stdout_logging(SimpleNamespace(logging=SimpleNamespace(off=_mark_off)))
     assert off_called is True
 
-    # M-5: encrypted coldkey fails fast when stdin is non-TTY and no env password
-    for var in ("BT_COLDKEY_PASSWORD", "BITTENSOR_COLDKEY_PASSWORD", "BT_WALLET_PASSWORD"):
-        monkeypatch.delenv(var, raising=False)
+    # M-5: encrypted coldkey fails fast when stdin is non-TTY
     monkeypatch.setattr("entertao_mcp.gamma.sys.stdin", SimpleNamespace(isatty=lambda: False))
     fake_encrypted_wallet = SimpleNamespace(coldkey_file=SimpleNamespace(is_encrypted=lambda: True))
     with pytest.raises(GammaChainError, match="non-TTY"):
@@ -1213,18 +1266,19 @@ async def test_h5_m5_m7_bittensor_adapter_sdk_edge_cases(tmp_path: Path, monkeyp
     assert not hasattr(adapter, "_wallet")
 
 
-async def test_mcp_server_registers_all_four_tools_and_wires_gamma_calls(tmp_path: Path) -> None:
+async def test_mcp_server_registers_all_five_tools_and_wires_gamma_calls(tmp_path: Path) -> None:
     tools = await server.mcp.list_tools()
     tool_names = {t.name for t in tools}
     assert tool_names == {
         "search_services",
         "get_service_manifest",
+        "compare_products",
         "check_or_fund_gamma",
         "call_gamma_service",
     }
 
     settings = _make_settings(tmp_path, bt_network="test", auto_mint=False)
-    adapter = FakeGammaAdapter()
+    adapter = _call_adapter()
     testnet_manifest_payload = copy.deepcopy(SAMPLE_MANIFEST_RESPONSE)
     testnet_manifest_payload["item"]["service"]["network"] = "test"
     registry = EntertaoRegistryClient(
@@ -1238,7 +1292,7 @@ async def test_mcp_server_registers_all_four_tools_and_wires_gamma_calls(tmp_pat
         provider_transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"ok": True})),
     )
     try:
-        quote = await server.check_or_fund_gamma(netuid=22, target_usd="1.00")
+        quote = await server.check_or_fund_gamma(netuid=22, target_usd="6.00")
         assert quote["status"] == "dry_run_quote"
 
         call_res = await server.call_gamma_service(

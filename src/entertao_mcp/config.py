@@ -29,6 +29,36 @@ def _parse_bool(raw: str | None, *, default: bool) -> bool:
     raise ValueError(f"Invalid boolean environment value: {raw!r}")
 
 
+def _parse_csv_set(raw: str | None) -> list[str]:
+    if raw is None:
+        return []
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _parse_operation_ids(raw: str | None) -> frozenset[str]:
+    """Parse ENTERTAO_ALLOW_OPERATIONS (comma-separated operation_ids)."""
+    return frozenset(_parse_csv_set(raw))
+
+
+def _parse_netuids(raw: str | None) -> frozenset[int]:
+    """Parse ENTERTAO_ALLOWED_NETUIDS (comma-separated non-negative integers)."""
+    netuids: set[int] = set()
+    for part in _parse_csv_set(raw):
+        if not part.isdigit():
+            raise ValueError(f"ENTERTAO_ALLOWED_NETUIDS must contain non-negative integers, got {part!r}")
+        netuids.add(int(part))
+    return frozenset(netuids)
+
+
+def _parse_non_negative_int(raw: str | None, *, default: int, env_name: str) -> int:
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip()
+    if not value.isdigit():
+        raise ValueError(f"{env_name} must be a non-negative integer, got {raw!r}")
+    return int(value)
+
+
 def _parse_decimal(raw: str | None, *, default: str, env_name: str) -> Decimal:
     value = default if raw is None or not raw.strip() else raw.strip()
     return parse_decimal_amount(value, label=env_name)
@@ -48,6 +78,13 @@ class Settings(BaseModel):
     max_mint_usd: Decimal = Field(default=Decimal("2.00"))
     daily_cap_usd: Decimal = Field(default=Decimal("5.00"))
     auto_mint: bool = Field(default=False)
+    allowed_netuids: frozenset[int] = Field(default_factory=frozenset)
+
+    # Operator policy for direct provider calls (call_gamma_service)
+    allow_operations: frozenset[str] = Field(default_factory=frozenset)
+    allow_undocumented: bool = Field(default=False)
+    max_daily_calls: int = Field(default=50, ge=0)
+    require_onchain_cap: bool = Field(default=True)
 
     usage_log_path: Path = Field(default_factory=lambda: Path.home() / ".entertao" / "usage.jsonl")
     http_timeout_seconds: float = Field(default=DEFAULT_HTTP_TIMEOUT_SECONDS)
@@ -73,14 +110,10 @@ class Settings(BaseModel):
         """Load settings from environment variables with safe testnet-first defaults."""
         network = os.getenv("BT_NETWORK", "test").strip().lower() or "test"
         if network not in {"test", "finney", "local"}:
-            raise ValueError(
-                f"BT_NETWORK must be 'test', 'finney', or 'local', got {network!r}"
-            )
+            raise ValueError(f"BT_NETWORK must be 'test', 'finney', or 'local', got {network!r}")
         usage_path_env = os.getenv("ENTERTAO_USAGE_LOG_PATH")
         usage_log_path = (
-            Path(usage_path_env).expanduser()
-            if usage_path_env
-            else Path.home() / ".entertao" / "usage.jsonl"
+            Path(usage_path_env).expanduser() if usage_path_env else Path.home() / ".entertao" / "usage.jsonl"
         )
         return cls(
             registry_base_url=os.getenv("ENTERTAO_REGISTRY_URL", DEFAULT_REGISTRY_BASE_URL),
@@ -99,5 +132,14 @@ class Settings(BaseModel):
                 env_name="ENTERTAO_DAILY_CAP_USD",
             ),
             auto_mint=_parse_bool(os.getenv("ENTERTAO_AUTO_MINT"), default=False),
+            allowed_netuids=_parse_netuids(os.getenv("ENTERTAO_ALLOWED_NETUIDS")),
+            allow_operations=_parse_operation_ids(os.getenv("ENTERTAO_ALLOW_OPERATIONS")),
+            allow_undocumented=_parse_bool(os.getenv("ENTERTAO_ALLOW_UNDOCUMENTED"), default=False),
+            max_daily_calls=_parse_non_negative_int(
+                os.getenv("ENTERTAO_MAX_DAILY_CALLS"),
+                default=50,
+                env_name="ENTERTAO_MAX_DAILY_CALLS",
+            ),
+            require_onchain_cap=_parse_bool(os.getenv("ENTERTAO_REQUIRE_ONCHAIN_CAP"), default=True),
             usage_log_path=usage_log_path,
         )

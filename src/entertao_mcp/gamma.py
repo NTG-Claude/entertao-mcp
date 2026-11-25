@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import os
 import platform
 import sys
 from decimal import Decimal
@@ -189,18 +188,12 @@ def _ensure_non_interactive_coldkey_ready(wallet: Any) -> None:
         return
     if not encrypted:
         return
-    has_env_password = any(
-        bool(os.getenv(name))
-        for name in (
-            "BT_COLDKEY_PASSWORD",
-            "BITTENSOR_COLDKEY_PASSWORD",
-            "BT_WALLET_PASSWORD",
-        )
-    )
-    if not has_env_password and not sys.stdin.isatty():
+    # No password environment variables are honored: none is a verified bittensor SDK contract, and
+    # an unlock prompt (getpass) on non-TTY MCP stdio would hang or corrupt the JSON-RPC stream.
+    if not sys.stdin.isatty():
         raise GammaChainError(
             "Encrypted coldkey cannot be unlocked interactively over non-TTY MCP stdio. "
-            "Configure a non-interactive unlock password environment variable or execute the mint manually via CLI."
+            "Mint manually via the bittensor CLI (btcli) instead, or keep ENTERTAO_AUTO_MINT=false."
         )
 
 
@@ -244,9 +237,7 @@ class BittensorGammaAdapter:
                     timeout=self.settings.http_timeout_seconds,
                 )
         except TimeoutError as exc:
-            raise GammaChainError(
-                f"Timed out querying Gamma deposit on network {self.settings.bt_network!r}."
-            ) from exc
+            raise GammaChainError(f"Timed out querying Gamma deposit on network {self.settings.bt_network!r}.") from exc
         except (BittensorUnavailableError, GammaChainError):
             raise
         except Exception as exc:  # noqa: BLE001 - sanitize arbitrary SDK errors
@@ -288,9 +279,7 @@ class BittensorGammaAdapter:
             raise GammaChainError(f"Failed to query TAO/USD oracle: {redact_text(str(exc))}") from None
 
         if not raw or _field_get(raw, "accepted_usd") is None:
-            raise GammaChainError(
-                f"TAO/USD oracle price is unavailable on network {self.settings.bt_network!r}."
-            )
+            raise GammaChainError(f"TAO/USD oracle price is unavailable on network {self.settings.bt_network!r}.")
 
         try:
             blocks_stale = int(_field_get(raw, "blocks_since_last_feed"))
@@ -362,9 +351,7 @@ class BittensorGammaAdapter:
                     timeout=self.settings.http_timeout_seconds,
                 )
         except TimeoutError as exc:
-            raise GammaChainError(
-                f"Timed out planning MintGamma on network {self.settings.bt_network!r}."
-            ) from exc
+            raise GammaChainError(f"Timed out planning MintGamma on network {self.settings.bt_network!r}.") from exc
         except (BittensorUnavailableError, GammaChainError):
             raise
         except Exception as exc:  # noqa: BLE001 - sanitize arbitrary SDK errors
@@ -455,7 +442,9 @@ class BittensorGammaAdapter:
                 )
         except TimeoutError as exc:
             raise GammaChainError(
-                f"Timed out waiting for MintGamma execution on network {self.settings.bt_network!r}."
+                f"Timed out waiting for MintGamma execution on network {self.settings.bt_network!r}; "
+                "the transaction may still have been broadcast. DO NOT RETRY automatically; check on-chain "
+                "state (the spend stays reserved in usage.jsonl)."
             ) from exc
         except (BittensorUnavailableError, GammaChainError):
             raise
@@ -497,9 +486,7 @@ class BittensorGammaAdapter:
 
         return MintExecutionResult(
             success=success,
-            tx_hash=_normalize_hash(
-                getattr(result, "extrinsic_hash", None) or getattr(result, "tx_hash", None)
-            ),
+            tx_hash=_normalize_hash(getattr(result, "extrinsic_hash", None) or getattr(result, "tx_hash", None)),
             block_hash=_normalize_hash(getattr(result, "block_hash", None)),
             gamma_minted=gamma_minted,
             tao_value=tao_value,

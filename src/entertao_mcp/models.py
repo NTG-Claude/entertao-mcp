@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+
+COMPARE_NOTICE = (
+    "Prices and product metadata are provider-stated, untrusted data researched by entertao.com; "
+    "verify with the provider before paying. entertao.com does not sell, proxy, or guarantee these services."
+)
 
 
 class GammaRequirement(BaseModel):
@@ -84,7 +90,13 @@ class ManifestEndpoint(BaseModel):
 
 
 class ManifestOperation(BaseModel):
-    """Compact summary of an OpenAPI operation in a manifest."""
+    """Compact summary of an OpenAPI operation in a manifest.
+
+    Mirrors the entertao.com manifest contract: ``safety`` is one of read, compute, write,
+    unknown, destructive, sensitive; ``completeness`` is complete or partial; and
+    ``auto_executable`` is entertao.com's own verdict. All of it is untrusted data that only
+    narrows what entertao-mcp will call automatically (see ``call_gamma_service``).
+    """
 
     model_config = ConfigDict(extra="ignore")
 
@@ -92,7 +104,9 @@ class ManifestOperation(BaseModel):
     method: str
     path: str
     summary: str | None = None
-    safety_class: str | None = None
+    safety: str | None = Field(default=None, validation_alias=AliasChoices("safety", "safety_class"))
+    completeness: str | None = None
+    auto_executable: bool | None = None
     input_schema: dict[str, Any] | None = None
 
 
@@ -148,3 +162,59 @@ class ServiceManifest(BaseModel):
     provider_status: str | None = None
     safety_notes: list[str] = Field(default_factory=list)
     source_endpoint: str = "products"
+
+
+class PricingUnit(BaseModel):
+    """One provider-stated price point (USD) from /v1/compare."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    label: str
+    unit: str
+    amount_usd: float
+    source_url: str | None = None
+
+    @field_validator("amount_usd")
+    @classmethod
+    def _validate_amount(cls, value: float) -> float:
+        if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+            raise ValueError("amount_usd must be a finite, non-negative number")
+        return value
+
+
+class CompareItem(BaseModel):
+    """One product row returned by /v1/compare."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    slug: str
+    name: str
+    netuid: int | None = None
+    category: str | None = None
+    tagline: str | None = None
+    verified: bool = False
+    check_status: str = "unchecked"
+    base_latency_ms: int | None = None
+    free_tier: bool | None = None
+    keyless: bool = False
+    auth: str | None = None
+    payment_methods: list[str] = Field(default_factory=list)
+    pricing_text: str | None = None
+    pricing_units: list[PricingUnit] = Field(default_factory=list)
+    matched_price: PricingUnit | None = None
+    pricing_url: str | None = None
+    access_url: str | None = None
+    researched_at: str | None = None
+    last_checked_at: str | None = None
+
+
+class CompareProductsResult(BaseModel):
+    """Structured result for the compare_products MCP tool."""
+
+    data_mode: str = "live"
+    sort: str
+    unit: str | None = None
+    price_note: str = ""
+    total: int = 0
+    items: list[CompareItem] = Field(default_factory=list)
+    notice: str = COMPARE_NOTICE

@@ -10,10 +10,10 @@ import sys
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -21,6 +21,13 @@ from .config import Settings
 from .money import format_decimal, parse_decimal_amount
 
 _IN_PROCESS_LOCKS: dict[str, asyncio.Lock] = {}
+
+# Write-ahead status for a provider call, appended under the ledger lock BEFORE signing.
+# The daily call budget counts these records, so concurrent or crashed calls still count.
+CALL_DISPATCHED_STATUS = "dispatched"
+
+# Mint statuses that keep counting against the daily cap.
+_COUNTED_MINT_STATUSES = frozenset({"minted", "submitted", "success", "reserved", "uncertain"})
 
 
 class SpendLimitExceededError(RuntimeError):
@@ -140,6 +147,7 @@ class UsageAuditLog:
             if sys.platform != "win32":
                 os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)  # 0o600 on fd
             os.write(fd, (line + "\n").encode("utf-8"))
+            os.fsync(fd)  # durable before we broadcast/sign: a crash must not lose a reservation
         finally:
             os.close(fd)
 
@@ -178,10 +186,14 @@ class UsageAuditLog:
         amount_tao: Decimal,
         amount_rao: int,
         tx_hash: str | None,
-        status: Literal["minted", "failed"],
+        status: Literal["minted", "failed", "uncertain"],
         now: datetime | None = None,
     ) -> AuditRecord:
-        """Append the final outcome for a prior write-ahead reservation."""
+        """Append the final outcome for a prior write-ahead reservation.
+
+        ``"uncertain"`` (broadcast happened but the outcome is unclear) keeps counting against the
+        daily cap exactly like ``"reserved"``; only ``"failed"`` (definitely not broadcast) releases it.
+        """
         return self.log_mint(
             network=network,
             netuid=netuid,
@@ -244,27 +256,23 @@ class UsageAuditLog:
         self.append(record)
         return record
 
-    def daily_minted_usd(self, *, now: datetime | None = None) -> Decimal:
-        """Sum exact USD minted or reserved today (UTC).
+    def _load_records(self) -> list[tuple[int, dict[str, Any], date]]:
+        """Parse and validate every ledger line, failing closed on any corruption.
 
-        Fails closed (raises ``AuditLogCorruptError``) if ``usage.jsonl`` contains
-        corrupt JSON, invalid timestamps, or malformed ``amount_usd`` values so
-        log corruption can never silently reset daily spend tracking.
+        Returns ``(line_no, record, utc_date)`` tuples. Raises ``AuditLogCorruptError`` if the
+        ledger is a symlink, unreadable, or contains corrupt JSON / non-object lines / invalid
+        timestamps, so corruption can never silently reset spend or call tracking.
         """
-        if not self.path.exists():
-            return Decimal("0")
         if self.path.is_symlink():
             raise AuditLogCorruptError(f"Refusing to read symlink audit log: {self.path}")
-
-        today = (now or datetime.now(UTC)).astimezone(UTC).date()
+        if not self.path.exists():
+            return []
         try:
             raw_text = self.path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             raise AuditLogCorruptError(f"Unable to read audit log {self.path}: {exc}") from exc
 
-        legacy_total = Decimal("0")
-        reservations: dict[str, tuple[str, Decimal]] = {}
-
+        records: list[tuple[int, dict[str, Any], date]] = []
         for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
             line = raw_line.strip()
             if not line:
@@ -279,10 +287,6 @@ class UsageAuditLog:
                 raise AuditLogCorruptError(
                     f"Malformed audit record (expected object) in {self.path} at line {line_no}; failing closed."
                 )
-
-            if data.get("event") != "mint_gamma":
-                continue
-
             ts_raw = data.get("timestamp")
             if not isinstance(ts_raw, str):
                 raise AuditLogCorruptError(
@@ -294,8 +298,28 @@ class UsageAuditLog:
                 raise AuditLogCorruptError(
                     f"Invalid ISO timestamp in {self.path} at line {line_no}; failing closed."
                 ) from exc
+            records.append((line_no, data, record_date))
+        return records
 
-            if record_date != today:
+    def verify_healthy(self) -> None:
+        """Fail closed (``AuditLogCorruptError``) unless the ledger is a readable, uncorrupted regular file."""
+        self._load_records()
+
+    def daily_minted_usd(self, *, network: str | None = None, now: datetime | None = None) -> Decimal:
+        """Sum exact USD minted, reserved, or uncertain today (UTC).
+
+        When ``network`` is given, only records for that network count (``test`` and ``finney``
+        never mix). Fails closed (raises ``AuditLogCorruptError``) if ``usage.jsonl`` contains
+        corrupt JSON, invalid timestamps, or malformed ``amount_usd`` values.
+        """
+        today = (now or datetime.now(UTC)).astimezone(UTC).date()
+        legacy_total = Decimal("0")
+        reservations: dict[str, tuple[str, Decimal]] = {}
+
+        for line_no, data, record_date in self._load_records():
+            if data.get("event") != "mint_gamma" or record_date != today:
+                continue
+            if network is not None and data.get("network") != network:
                 continue
 
             status = str(data.get("status") or "")
@@ -314,20 +338,21 @@ class UsageAuditLog:
             res_id = data.get("reservation_id")
             if isinstance(res_id, str) and res_id:
                 prev = reservations.get(res_id)
+                prev_amt = prev[1] if prev is not None else Decimal("0")
                 if status == "failed":
                     reservations[res_id] = ("failed", Decimal("0"))
-                elif status in {"minted", "submitted", "success"}:
-                    prev_amt = prev[1] if prev is not None and prev[0] == "reserved" else Decimal("0")
-                    reservations[res_id] = ("minted", max(amount, prev_amt))
                 elif status == "reserved":
                     if prev is None:
                         reservations[res_id] = ("reserved", amount)
+                elif status in _COUNTED_MINT_STATUSES:
+                    # minted/uncertain: never count less than what was reserved
+                    reservations[res_id] = (status, max(amount, prev_amt))
                 else:
                     raise AuditLogCorruptError(
                         f"Unknown mint_gamma status {status!r} in {self.path} at line {line_no}; failing closed."
                     )
             else:
-                if status in {"minted", "submitted", "success", "reserved"}:
+                if status in _COUNTED_MINT_STATUSES:
                     legacy_total += amount
                 elif status != "failed":
                     raise AuditLogCorruptError(
@@ -336,6 +361,23 @@ class UsageAuditLog:
 
         reserved_total = sum((amt for st, amt in reservations.values() if st != "failed"), Decimal("0"))
         return legacy_total + reserved_total
+
+    def daily_call_count(self, *, network: str | None = None, now: datetime | None = None) -> int:
+        """Count provider calls dispatched today (UTC), optionally scoped to ``network``.
+
+        Counts write-ahead ``dispatched`` records, so calls that crashed mid-flight still count.
+        Fails closed on ledger corruption like ``daily_minted_usd``.
+        """
+        today = (now or datetime.now(UTC)).astimezone(UTC).date()
+        count = 0
+        for _line_no, data, record_date in self._load_records():
+            if data.get("event") != "call_gamma_service" or record_date != today:
+                continue
+            if network is not None and data.get("network") != network:
+                continue
+            if data.get("status") == CALL_DISPATCHED_STATUS:
+                count += 1
+        return count
 
 
 def enforce_spend_guardrails(

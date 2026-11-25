@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import ipaddress
 import re
@@ -21,6 +22,9 @@ _BLOCKED_HOSTNAMES = frozenset({"localhost", "localhost.localdomain", "ip6-local
 _BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _DEFAULT_ALLOWED_PORTS = frozenset({443})
+
+# Bittensor uses the generic Substrate SS58 network prefix 42 (addresses start with "5").
+BITTENSOR_SS58_PREFIX = 42
 
 _BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _BASE58_MAP = {ch: idx for idx, ch in enumerate(_BASE58_ALPHABET)}
@@ -63,9 +67,7 @@ _QUOTED_SECRET_RE = re.compile(
     r"signature|access[_-]?token|refresh[_-]?token|session[_-]?token)[\"']?\s*[:=]\s*)"
     r"(?:\"[^\"]*\"|'[^']*')"
 )
-_UNQUOTED_MNEMONIC_RE = re.compile(
-    r"(?i)((?:mnemonic|seed)\s*[:=]\s*)(?:[a-z]{3,12}(?:\s+[a-z]{3,12}){5,23})"
-)
+_UNQUOTED_MNEMONIC_RE = re.compile(r"(?i)((?:mnemonic|seed)\s*[:=]\s*)(?:[a-z]{3,12}(?:\s+[a-z]{3,12}){5,23})")
 _UNQUOTED_SECRET_RE = re.compile(
     r"(?i)((?:password|passwd|passphrase|secret|mnemonic|seed|private[_-]?key|api[_-]?key|"
     r"signature|access[_-]?token|refresh[_-]?token|session[_-]?token)\s*[:=]\s*)"
@@ -78,7 +80,7 @@ class SSRFBlockedError(ValueError):
 
 
 def is_valid_ss58_address(address: str) -> bool:
-    """Verify canonical Substrate / Bittensor SS58 syntax and Blake2b-512 checksum."""
+    """Verify a Bittensor SS58 address: prefix 42, 32-byte public key, and Blake2b-512 checksum."""
     if not isinstance(address, str) or not (46 <= len(address) <= 48):
         return False
     if any(ch not in _BASE58_MAP for ch in address):
@@ -91,15 +93,9 @@ def is_valid_ss58_address(address: str) -> bool:
     leading_zeros = len(address) - len(address.lstrip("1"))
     decoded = b"\x00" * leading_zeros + raw
 
-    # Standard 32-byte public key + 1-byte prefix (0..63) -> 35 bytes,
-    # or 2-byte prefix (64..16383) -> 36 bytes, with 2-byte Blake2b checksum.
-    if len(decoded) == 35:
-        if decoded[0] >= 64:
-            return False
-    elif len(decoded) == 36:
-        if not (64 <= decoded[0] < 128):
-            return False
-    else:
+    # 1-byte prefix (42) + 32-byte public key + 2-byte Blake2b checksum = 35 bytes.
+    # Other Substrate networks (e.g. Polkadot prefix 0, Kusama 2, or 2-byte prefixes) are rejected.
+    if len(decoded) != 35 or decoded[0] != BITTENSOR_SS58_PREFIX:
         return False
 
     checksum = hashlib.blake2b(b"SS58PRE" + decoded[:-2], digest_size=64).digest()[:2]
@@ -189,8 +185,7 @@ def validate_provider_url(
     normalized_allowlist = {h.strip().lower().rstrip(".") for h in allowed_hosts if h.strip()}
     if hostname not in normalized_allowlist:
         raise SSRFBlockedError(
-            f"Host {hostname!r} is not in the manifest allowlist for this service "
-            f"({sorted(normalized_allowlist)})."
+            f"Host {hostname!r} is not in the manifest allowlist for this service ({sorted(normalized_allowlist)})."
         )
 
     try:
@@ -218,6 +213,23 @@ def validate_provider_url(
             raise SSRFBlockedError(f"SSRF blocked: {hostname!r} resolved to forbidden IP {ip!r}.")
 
     return url, resolved_ips
+
+
+async def resolve_provider_target_async(
+    manifest: ServiceManifest,
+    path: str,
+    *,
+    resolver: ResolverFn | None = None,
+    allowed_ports: Iterable[int] = _DEFAULT_ALLOWED_PORTS,
+) -> tuple[str, str, list[str]]:
+    """Async ``resolve_provider_target`` that runs blocking DNS resolution off the event loop."""
+    return await asyncio.to_thread(
+        resolve_provider_target,
+        manifest,
+        path,
+        resolver=resolver,
+        allowed_ports=allowed_ports,
+    )
 
 
 def _validate_path_segments(path: str) -> None:

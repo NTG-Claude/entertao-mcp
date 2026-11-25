@@ -95,7 +95,9 @@ SAMPLE_MANIFEST_RESPONSE: dict[str, Any] = {
                 "method": "POST",
                 "path": "/desearch/ai/search/links/web",
                 "summary": "AI Web Search",
-                "safety_class": "read",
+                "safety": "read",
+                "completeness": "complete",
+                "auto_executable": True,
                 "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}},
             }
         ],
@@ -111,7 +113,8 @@ SAMPLE_MANIFEST_RESPONSE: dict[str, Any] = {
                     "netuid": 22,
                     "service_hotkey": "5CUu1QhvrfyMDBELUPJLt4c7uJFbi7TKqDHkS1Zz41oD4dyP",
                     "signature_scheme": "btauth/1",
-                    "mode": "signed_direct",
+                    "mode": "btauth_signed",
+                    "link": "same_endpoint",
                 },
             }
         ],
@@ -143,7 +146,7 @@ SAMPLE_CONNECTION_RESPONSE: dict[str, Any] = {
             {
                 "kind": "openapi",
                 "base_url": "https://api.desearch.ai",
-                "callability_status": "reachable",
+                "callability_status": "endpoint_verified",
                 "last_checked_at": "2026-11-24T08:22:21.847Z",
             }
         ],
@@ -318,3 +321,181 @@ async def test_registry_handles_rate_limit_and_oversized_response() -> None:
     with pytest.raises(RegistryError) as size_exc:
         await size_client.search_services("llm")
     assert size_exc.value.code == "RESPONSE_TOO_LARGE"
+
+
+SAMPLE_COMPARE_RESPONSE: dict[str, Any] = {
+    "data_mode": "live",
+    "sort": "cheapest",
+    "unit": "usd_per_1m_input_tokens",
+    "price_note": "Provider-stated prices; verify before paying.",
+    "total": 2,
+    "items": [
+        {
+            "slug": "chutes",
+            "name": "Chutes",
+            "netuid": 64,
+            "category": "inference",
+            "tagline": "Serverless AI compute",
+            "verified": True,
+            "check_status": "verified",
+            "base_latency_ms": 120,
+            "free_tier": True,
+            "keyless": False,
+            "auth": "api_key",
+            "payment_methods": ["card", "crypto"],
+            "pricing_text": "From $0.10 / 1M input tokens",
+            "pricing_units": [
+                {
+                    "label": "Llama input",
+                    "unit": "usd_per_1m_input_tokens",
+                    "amount_usd": 0.1,
+                    "source_url": "https://chutes.ai/pricing",
+                }
+            ],
+            "matched_price": {
+                "label": "Llama input",
+                "unit": "usd_per_1m_input_tokens",
+                "amount_usd": 0.1,
+                "source_url": "https://chutes.ai/pricing",
+            },
+            "pricing_url": "https://chutes.ai/pricing",
+            "access_url": "https://chutes.ai",
+            "researched_at": "2026-11-20T10:00:00Z",
+            "last_checked_at": "2026-11-24T08:22:21.847Z",
+        },
+        {
+            "slug": "no-price",
+            "name": "No Price",
+            "netuid": None,
+            "category": "inference",
+            "tagline": None,
+            "verified": False,
+            "check_status": "unchecked",
+            "base_latency_ms": None,
+            "free_tier": None,
+            "keyless": True,
+            "auth": "none",
+            "payment_methods": [],
+            "pricing_text": None,
+            "pricing_units": [],
+            "matched_price": None,
+            "pricing_url": None,
+            "access_url": None,
+            "researched_at": "2026-11-20T10:00:00Z",
+            "last_checked_at": None,
+        },
+    ],
+}
+
+
+async def test_compare_products_serializes_query_and_parses_items() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json=SAMPLE_COMPARE_RESPONSE)
+
+    client = EntertaoRegistryClient(transport=httpx.MockTransport(handler))
+    result = await client.compare_products(
+        q=" llama ",
+        category="inference",
+        unit="usd_per_1m_input_tokens",
+        payment="card",
+        verified=True,
+        free_tier=True,
+        sort="cheapest",
+        limit=5,
+    )
+
+    assert len(captured) == 1
+    req = captured[0]
+    assert req.method == "GET"
+    assert req.url.path == "/v1/compare"
+    assert dict(req.url.params) == {
+        "q": "llama",
+        "category": "inference",
+        "unit": "usd_per_1m_input_tokens",
+        "payment": "card",
+        "verified": "true",
+        "free_tier": "true",
+        "sort": "cheapest",
+        "limit": "5",
+    }
+    assert "Authorization" not in req.headers
+
+    assert result.total == 2
+    assert result.unit == "usd_per_1m_input_tokens"
+    assert result.items[0].slug == "chutes"
+    assert result.items[0].matched_price is not None
+    assert result.items[0].matched_price.amount_usd == 0.1
+    assert result.items[0].pricing_units[0].source_url == "https://chutes.ai/pricing"
+    assert "untrusted" in result.notice
+
+
+async def test_compare_products_defaults_omit_optional_params() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={**SAMPLE_COMPARE_RESPONSE, "sort": "recommended", "unit": None})
+
+    client = EntertaoRegistryClient(transport=httpx.MockTransport(handler))
+    result = await client.compare_products()
+
+    assert dict(captured[0].url.params) == {"sort": "recommended", "limit": "10"}
+    assert result.unit is None
+
+
+async def test_compare_products_preserves_null_matched_price() -> None:
+    client = EntertaoRegistryClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=SAMPLE_COMPARE_RESPONSE))
+    )
+    result = await client.compare_products(unit="usd_per_1m_input_tokens")
+    assert result.items[1].matched_price is None
+    assert result.items[1].base_latency_ms is None
+    assert result.items[1].free_tier is None
+    assert result.model_dump(mode="json")["items"][1]["matched_price"] is None
+
+
+async def test_compare_products_cheapest_without_unit_fails_before_http() -> None:
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json=SAMPLE_COMPARE_RESPONSE)
+
+    client = EntertaoRegistryClient(transport=httpx.MockTransport(handler))
+    with pytest.raises(ValueError, match="requires a unit"):
+        await client.compare_products(sort="cheapest")
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"sort": "popular"},
+        {"unit": "usd_per_banana"},
+        {"payment": "wire_transfer"},
+        {"limit": 0},
+        {"limit": 21},
+        {"q": "x" * 201},
+    ],
+)
+async def test_compare_products_rejects_invalid_inputs_before_http(kwargs: dict[str, Any]) -> None:
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json=SAMPLE_COMPARE_RESPONSE)
+
+    client = EntertaoRegistryClient(transport=httpx.MockTransport(handler))
+    with pytest.raises(ValueError):
+        await client.compare_products(**kwargs)
+    assert calls == []
+
+
+async def test_compare_products_rejects_malformed_response() -> None:
+    client = EntertaoRegistryClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"total": 0})))
+    with pytest.raises(RegistryError) as exc_info:
+        await client.compare_products()
+    assert exc_info.value.code == "MALFORMED_RESPONSE"

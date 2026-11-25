@@ -6,16 +6,21 @@ credentials to entertao.com.
 
 from __future__ import annotations
 
+import asyncio
 import re
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 from urllib.parse import quote, urlparse
 
 import httpx
+from pydantic import ValidationError
 
 from . import __version__
 from .config import DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_REGISTRY_BASE_URL, MAX_RESPONSE_BYTES
 from .models import (
     AccessOptionSummary,
+    CompareItem,
+    CompareProductsResult,
     GammaRequirement,
     ManifestAccessMethod,
     ManifestEndpoint,
@@ -28,10 +33,26 @@ from .models import (
 from .security import redact_text
 
 _VALID_SERVICE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
-_UUID_RE = re.compile(
-    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-)
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _VALID_PAYMENT_METHODS = frozenset({"gamma", "x402", "card", "crypto", "free", "invoice", "token", "any", ""})
+_COMPARE_PAYMENT_METHODS = frozenset({"card", "crypto", "x402", "gamma", "free", "invoice", "token"})
+_COMPARE_SORTS = frozenset({"recommended", "cheapest", "fastest"})
+_COMPARE_UNITS = frozenset(
+    {
+        "usd_per_1m_input_tokens",
+        "usd_per_1m_output_tokens",
+        "usd_per_gpu_hour",
+        "usd_per_1k_requests",
+        "usd_per_gb_month",
+        "usd_per_second",
+        "usd_per_month",
+        "usd_per_unit",
+    }
+)
+_COMPARE_MAX_LIMIT = 20
+_T = TypeVar("_T")
+# Only these callability statuses count as a verified endpoint ("reachable" is not proof of a working API).
+_VERIFIED_CONNECTION_STATUSES = frozenset({"verified", "endpoint_verified"})
 
 
 class RegistryError(RuntimeError):
@@ -203,7 +224,7 @@ def _parse_service_connection_fallback(payload: dict[str, Any], requested_id: st
                     url=str(ep["base_url"]),
                     kind=str(ep.get("kind") or "api"),
                     source="chain",
-                    verified=status in {"verified", "endpoint_verified", "reachable"},
+                    verified=status in _VERIFIED_CONNECTION_STATUSES,
                     checked_at=ep.get("last_checked_at"),
                 )
             )
@@ -221,16 +242,16 @@ def _parse_service_connection_fallback(payload: dict[str, Any], requested_id: st
         if pm_type == "gamma":
             pm_netuid = pm.get("netuid")
             resolved_netuid = pm_netuid if pm_netuid is not None else item.get("netuid")
+            signature_scheme = pm.get("signature_scheme") or pm.get("signature")
             gamma_req = GammaRequirement(
                 netuid=resolved_netuid,
                 network=str(pm.get("network") or network).strip().lower() or network,
                 service_id=_safe_service_id(item.get("service_id"), requested_id),
                 service_hotkey=pm.get("service_hotkey") or pm.get("receiver_hotkey"),
                 spender_hotkey=pm.get("spender_hotkey"),
-                max_spend_gamma=(
-                    str(pm["max_spend_gamma"]) if pm.get("max_spend_gamma") is not None else None
-                ),
-                signature_scheme=pm.get("signature_scheme") or pm.get("signature"),
+                max_spend_gamma=(str(pm["max_spend_gamma"]) if pm.get("max_spend_gamma") is not None else None),
+                signature_scheme=signature_scheme,
+                mode="btauth_signed" if signature_scheme == "btauth/1" else "payment_only",
             )
             gamma_reqs.append(gamma_req)
         access_methods.append(
@@ -252,12 +273,26 @@ def _parse_service_connection_fallback(payload: dict[str, Any], requested_id: st
         allowed_https_hosts=allowed_hosts,
         access_methods=access_methods,
         gamma_requirements=gamma_reqs,
-        executable=bool(allowed_hosts),
+        # The connection record carries no validated execution manifest or operations list, so it is
+        # discovery-only: call_gamma_service refuses it. Use the product manifest (slug) to execute.
+        executable=False,
         safety_notes=[
-            "Loaded from on-chain service connection record; treat provider metadata as untrusted data."
+            "Loaded from on-chain service connection record; treat provider metadata as untrusted data.",
+            "Not executable via entertao-mcp: no validated execution manifest or operations list.",
         ],
         source_endpoint="services_connection",
     )
+
+
+def _validated(build: Callable[[], _T]) -> _T:
+    """Run a response parser, mapping pydantic validation failures to a MALFORMED_RESPONSE RegistryError."""
+    try:
+        return build()
+    except ValidationError as exc:
+        raise RegistryError(
+            f"Malformed response from entertao.com ({exc.error_count()} invalid field(s)).",
+            code="MALFORMED_RESPONSE",
+        ) from None
 
 
 class EntertaoRegistryClient:
@@ -285,13 +320,15 @@ class EntertaoRegistryClient:
             headers={
                 "User-Agent": f"entertao-mcp/{__version__}",
                 "Accept": "application/json",
+                # Never accept compressed bodies: max_response_bytes must bound the decoded size.
+                "Accept-Encoding": "identity",
             },
             transport=self._transport,
         )
 
     async def _get_json(self, path: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
         try:
-            async with self._build_client() as client:
+            async with asyncio.timeout(self.timeout_seconds), self._build_client() as client:
                 async with client.stream("GET", path, params=params) as response:
                     chunks: list[bytes] = []
                     total_bytes = 0
@@ -310,6 +347,11 @@ class EntertaoRegistryClient:
                     retry_after = response.headers.get("Retry-After")
         except RegistryError:
             raise
+        except TimeoutError:
+            raise RegistryError(
+                f"entertao.com request exceeded the overall deadline of {self.timeout_seconds}s.",
+                code="REGISTRY_TIMEOUT",
+            ) from None
         except httpx.HTTPError as exc:
             raise RegistryError(
                 f"entertao.com request failed: {redact_text(str(exc))}",
@@ -409,9 +451,75 @@ class EntertaoRegistryClient:
                 f"/v1/products/{encoded_id}/manifest",
                 params={"limit": bounded_limit},
             )
-            return _parse_product_manifest(payload, validated_id)
+            return _validated(lambda: _parse_product_manifest(payload, validated_id))
         except RegistryError as exc:
             if exc.status_code == 404 and is_uuid(validated_id):
                 conn_payload = await self._get_json(f"/v1/services/{encoded_id}/connection")
-                return _parse_service_connection_fallback(conn_payload, validated_id)
+                return _validated(lambda: _parse_service_connection_fallback(conn_payload, validated_id))
             raise
+
+    async def compare_products(
+        self,
+        *,
+        q: str | None = None,
+        category: str | None = None,
+        unit: str | None = None,
+        payment: str | None = None,
+        verified: bool = False,
+        free_tier: bool = False,
+        sort: str = "recommended",
+        limit: int = 10,
+    ) -> CompareProductsResult:
+        """Query entertao.com /v1/compare and return validated, provider-stated price comparisons."""
+        cleaned_sort = sort.strip().lower() if sort else "recommended"
+        if cleaned_sort not in _COMPARE_SORTS:
+            raise ValueError(f"Unsupported sort {sort!r}. Expected one of: {', '.join(sorted(_COMPARE_SORTS))}.")
+        cleaned_unit = unit.strip().lower() if unit and unit.strip() else None
+        if cleaned_unit is not None and cleaned_unit not in _COMPARE_UNITS:
+            raise ValueError(f"Unsupported unit {unit!r}. Expected one of: {', '.join(sorted(_COMPARE_UNITS))}.")
+        if cleaned_sort == "cheapest" and cleaned_unit is None:
+            raise ValueError(
+                "sort='cheapest' requires a unit (prices in different units cannot be compared). "
+                f"Expected one of: {', '.join(sorted(_COMPARE_UNITS))}."
+            )
+        cleaned_payment = payment.strip().lower() if payment and payment.strip() else None
+        if cleaned_payment is not None and cleaned_payment not in _COMPARE_PAYMENT_METHODS:
+            raise ValueError(
+                f"Unsupported payment {payment!r}. Expected one of: {', '.join(sorted(_COMPARE_PAYMENT_METHODS))}."
+            )
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= _COMPARE_MAX_LIMIT:
+            raise ValueError(f"limit must be between 1 and {_COMPARE_MAX_LIMIT}.")
+        cleaned_q = q.strip() if q else ""
+        if len(cleaned_q) > 200:
+            raise ValueError("q must be at most 200 characters.")
+        cleaned_category = category.strip() if category and category.strip() else None
+
+        params: dict[str, Any] = {"sort": cleaned_sort, "limit": int(limit)}
+        if cleaned_q:
+            params["q"] = cleaned_q
+        if cleaned_category:
+            params["category"] = cleaned_category
+        if cleaned_unit:
+            params["unit"] = cleaned_unit
+        if cleaned_payment:
+            params["payment"] = cleaned_payment
+        if verified:
+            params["verified"] = "true"
+        if free_tier:
+            params["free_tier"] = "true"
+
+        payload = await self._get_json("/v1/compare", params=params)
+        raw_items = payload.get("items")
+        if not isinstance(raw_items, list):
+            raise RegistryError("Malformed compare response: missing items list.", code="MALFORMED_RESPONSE")
+
+        items = _validated(lambda: [CompareItem.model_validate(item) for item in raw_items if isinstance(item, dict)])
+        raw_unit = payload.get("unit")
+        return CompareProductsResult(
+            data_mode=str(payload.get("data_mode") or "live"),
+            sort=str(payload.get("sort") or cleaned_sort),
+            unit=raw_unit if isinstance(raw_unit, str) else None,
+            price_note=str(payload.get("price_note") or ""),
+            total=int(payload.get("total", len(items))),
+            items=items,
+        )

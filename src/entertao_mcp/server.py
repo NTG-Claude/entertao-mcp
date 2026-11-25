@@ -141,6 +141,45 @@ async def search_services(
 
 
 @mcp.tool()
+async def compare_products(
+    q: str | None = None,
+    category: str | None = None,
+    unit: str | None = None,
+    payment: str | None = None,
+    verified: bool = False,
+    free_tier: bool = False,
+    sort: str = "recommended",
+    limit: int = 10,
+) -> dict[str, Any]:
+    """Compare Bittensor products on entertao.com by provider-stated price, latency, and access.
+
+    Read-only. `sort="cheapest"` requires `unit` (one of usd_per_1m_input_tokens,
+    usd_per_1m_output_tokens, usd_per_gpu_hour, usd_per_1k_requests, usd_per_gb_month,
+    usd_per_second, usd_per_month, usd_per_unit) because prices in different units are not
+    comparable. `payment` is one of card, crypto, x402, gamma, free, invoice, token; `limit` is 1-20.
+    `matched_price` is null when a product has no price in the requested unit.
+    All prices and metadata are provider-stated, untrusted data; verify with the provider
+    before paying. Nothing is purchased or called by this tool.
+    """
+
+    async def _impl() -> dict[str, Any]:
+        client = _get_registry_client()
+        result = await client.compare_products(
+            q=q,
+            category=category,
+            unit=unit,
+            payment=payment,
+            verified=verified,
+            free_tier=free_tier,
+            sort=sort,
+            limit=limit,
+        )
+        return result.model_dump(mode="json")
+
+    return await _run_sanitized(_impl)
+
+
+@mcp.tool()
 async def get_service_manifest(service_id: str) -> dict[str, Any]:
     """Fetch endpoint documentation, OpenAPI operation summaries, and Gamma requirements.
 

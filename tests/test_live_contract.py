@@ -57,6 +57,8 @@ async def test_live_search_services_contract(client: EntertaoRegistryClient) -> 
     assert any(s.pricing for s in result.services)
     assert any(s.payment_methods for s in result.services)
     assert any(s.access_options for s in result.services), "include=access returned no access options"
+    assert any(s.executable is True for s in result.services), "include=access returned no executable service"
+    assert any(s.preferred_access for s in result.services), "include=access returned no preferred_access"
 
 
 async def test_live_compare_products_contract(client: EntertaoRegistryClient) -> None:

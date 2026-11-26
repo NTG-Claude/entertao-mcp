@@ -112,6 +112,9 @@ def _safe_service_id(candidate: Any, fallback: str) -> str:
 def _parse_product_summary(raw: dict[str, Any]) -> ServiceSummary:
     check = _as_dict(raw.get("check"))
     access = _as_dict(raw.get("access"))
+    execution = _as_dict(raw.get("execution"))
+    raw_exec = execution.get("executable")
+    raw_basis = raw.get("pricing_basis")
 
     options: list[AccessOptionSummary] = []
     for opt in access.get("options") or []:
@@ -144,6 +147,9 @@ def _parse_product_summary(raw: dict[str, Any]) -> ServiceSummary:
         mcp_url=raw.get("mcp_url"),
         auth=raw.get("auth"),
         pricing=raw.get("pricing"),
+        pricing_basis=raw_basis if isinstance(raw_basis, str) else None,
+        executable=raw_exec if isinstance(raw_exec, bool) else None,
+        preferred_access=[str(x) for x in (execution.get("preferred_access") or []) if x],
         payment_methods=payment_methods,
         subnet_gamma_enabled=bool(raw.get("subnet_gamma_enabled", False)),
         access_options=options,

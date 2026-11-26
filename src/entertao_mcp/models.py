@@ -60,6 +60,9 @@ class ServiceSummary(BaseModel):
     mcp_url: str | None = None
     auth: str | None = None
     pricing: str | None = None
+    pricing_basis: str | None = None
+    executable: bool | None = None
+    preferred_access: list[str] = Field(default_factory=list)
     payment_methods: list[str] = Field(default_factory=list)
     subnet_gamma_enabled: bool = False
     access_options: list[AccessOptionSummary] = Field(default_factory=list)
@@ -118,6 +121,7 @@ class ManifestAccessMethod(BaseModel):
     type: str
     runtime_support: str | None = None
     source: str | None = None
+    applies_to: list[str] | None = None
     note: str | None = None
     key_location: dict[str, Any] | None = None
     credential_env: str | None = None
@@ -194,12 +198,18 @@ class CompareItem(BaseModel):
     tagline: str | None = None
     verified: bool = False
     check_status: str = "unchecked"
+    executable: bool = False
+    operation_count: int = 0
     base_latency_ms: int | None = None
     free_tier: bool | None = None
     keyless: bool = False
+    keyless_free: bool = False
     auth: str | None = None
     payment_methods: list[str] = Field(default_factory=list)
+    onchain_payment_methods: list[str] = Field(default_factory=list)
     pricing_text: str | None = None
+    pricing_basis: str | None = None
+    price_status: str = "not_stated"
     pricing_units: list[PricingUnit] = Field(default_factory=list)
     matched_price: PricingUnit | None = None
     pricing_url: str | None = None

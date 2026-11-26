@@ -30,9 +30,11 @@ SAMPLE_PRODUCTS_RESPONSE: dict[str, Any] = {
             "mcp_url": "https://mcp.desearch.ai/mcp",
             "auth": "api_key",
             "pricing": "Pay as you go",
+            "pricing_basis": "per_model",
             "payment_methods": ["card", "crypto"],
             "subnet_gamma_enabled": True,
             "check": {"status": "verified"},
+            "execution": {"executable": True, "preferred_access": ["api_key", "gamma"]},
             "access": {
                 "options": [
                     {
@@ -226,6 +228,9 @@ async def test_search_services_builds_query_and_parses_gamma_targets() -> None:
     assert svc.slug == "desearch"
     assert svc.netuid == 22
     assert svc.verification_status == "verified"
+    assert svc.executable is True
+    assert svc.preferred_access == ["api_key", "gamma"]
+    assert svc.pricing_basis == "per_model"
     assert "gamma" in svc.payment_methods
     assert len(svc.gamma_targets) == 1
     assert svc.gamma_targets[0].service_hotkey == "5CUu1QhvrfyMDBELUPJLt4c7uJFbi7TKqDHkS1Zz41oD4dyP"
@@ -256,6 +261,86 @@ async def test_get_service_manifest_by_slug_extracts_https_hosts_only() -> None:
     assert manifest.operations[0].path == "/desearch/ai/search/links/web"
     assert len(manifest.gamma_requirements) == 1
     assert manifest.gamma_requirements[0].signature_scheme == "btauth/1"
+
+
+async def test_manifest_preserves_applies_to_and_compare_preserves_price_status() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/products/chutes/manifest":
+            return httpx.Response(
+                200,
+                json={
+                    "data_mode": "live",
+                    "item": {
+                        **SAMPLE_MANIFEST_RESPONSE["item"],
+                        "service": {**SAMPLE_MANIFEST_RESPONSE["item"]["service"], "id": "chutes", "name": "Chutes"},
+                        "access": [
+                            {
+                                "type": "api_key",
+                                "runtime_support": "supported",
+                                "source": "openapi",
+                                "applies_to": ["openapi"],
+                                "key_location": {"in": "header", "name": "X-API-Key"},
+                            },
+                            {
+                                "type": "bearer",
+                                "runtime_support": "supported",
+                                "source": "openai_standard",
+                                "applies_to": ["openai_standard"],
+                            },
+                        ],
+                    },
+                },
+            )
+        if request.url.path == "/v1/compare":
+            return httpx.Response(
+                200,
+                json={
+                    "data_mode": "live",
+                    "sort": "cheapest",
+                    "unit": "usd_per_1m_input_tokens",
+                    "price_note": "Prices are provider-stated.",
+                    "total": 2,
+                    "items": [
+                        {
+                            "slug": "chutes",
+                            "name": "Chutes",
+                            "verified": True,
+                            "executable": True,
+                            "pricing_basis": "per_model",
+                            "price_status": "stated",
+                            "matched_price": {
+                                "label": "Qwen input",
+                                "unit": "usd_per_1m_input_tokens",
+                                "amount_usd": 0.039,
+                                "source_url": "https://llm.chutes.ai/v1/models",
+                            },
+                        },
+                        {
+                            "slug": "fugal",
+                            "name": "Fugal",
+                            "verified": True,
+                            "executable": True,
+                            "pricing_basis": "per_model",
+                            "price_status": "per_model_see_pricing_url",
+                            "matched_price": None,
+                        },
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    client = EntertaoRegistryClient(transport=httpx.MockTransport(handler))
+    manifest = await client.get_service_manifest("chutes")
+    assert [(a.type, a.applies_to) for a in manifest.access_methods] == [
+        ("api_key", ["openapi"]),
+        ("bearer", ["openai_standard"]),
+    ]
+
+    cmp = await client.compare_products(category="inference", unit="usd_per_1m_input_tokens", sort="cheapest")
+    assert [(i.slug, i.price_status, i.pricing_basis) for i in cmp.items] == [
+        ("chutes", "stated", "per_model"),
+        ("fugal", "per_model_see_pricing_url", "per_model"),
+    ]
 
 
 async def test_get_service_manifest_falls_back_to_connection_for_uuid() -> None:

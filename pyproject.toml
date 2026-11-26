@@ -78,3 +78,4 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-q"
+markers = ["live: read-only contract tests against live entertao.com (opt-in via ENTERTAO_RUN_LIVE_TESTS=1)"]

@@ -82,3 +82,9 @@ uv run ruff check .
 uv run ruff format --check .
 uv run mypy src
 ```
+
+### Live contract check (opt-in, before releases)
+
+Read-only GETs against `entertao.com` (override with `ENTERTAO_BASE_URL`) to catch drift from the response models; skipped by default.
+- Bash: `ENTERTAO_RUN_LIVE_TESTS=1 uv run pytest -m live`
+- PowerShell: `$env:ENTERTAO_RUN_LIVE_TESTS="1"; uv run pytest -m live`

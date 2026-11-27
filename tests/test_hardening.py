@@ -169,7 +169,6 @@ async def test_h1_unsafe_operations_refused_before_signing(tmp_path: Path, op: M
 @pytest.mark.parametrize(
     "op",
     [
-        _op("/desearch/ai/search", safety="read", completeness="complete", auto_executable=None),
         _op("/desearch/ai/search", safety="compute", completeness=None, auto_executable=True),
         _op("/desearch/ai/search", method="GET", safety="read"),
     ],
@@ -186,6 +185,7 @@ async def test_h1_safe_documented_operations_auto_execute(tmp_path: Path, op: Ma
     [
         _op("/desearch/ai/search", safety="read", completeness="complete", auto_executable=False),
         _op("/desearch/ai/search", safety="compute", completeness="partial", auto_executable=True),
+        _op("/desearch/ai/search", safety="read", completeness="complete", auto_executable=None),
     ],
 )
 async def test_h1_explicit_non_auto_or_partial_operations_blocked(tmp_path: Path, op: ManifestOperation) -> None:
@@ -293,8 +293,8 @@ async def test_h1_corrupt_or_symlinked_ledger_blocks_calls_before_signing(
         ({"mode": "payment_only"}, "mode 'payment_only'"),
         ({"mode": None}, "mode None"),
         ({"link": None}, "link None"),
-        ({"link": "same_host"}, "link 'same_host'"),
-        ({"link": "same_domain"}, "link 'same_domain'"),
+        ({"link": "same_openapi"}, "link 'same_openapi'"),
+        ({"link": "same_subnet"}, "link 'same_subnet'"),
     ],
 )
 async def test_h2_gamma_requirement_must_be_strict_and_confirmed(
@@ -307,8 +307,9 @@ async def test_h2_gamma_requirement_must_be_strict_and_confirmed(
     assert adapter.sign_calls == []
 
 
-async def test_h2_same_openapi_link_is_accepted(tmp_path: Path) -> None:
-    res = await _call(_sample_manifest(link="same_openapi"), _make_settings(tmp_path), _call_adapter())
+@pytest.mark.parametrize("link", ["same_endpoint", "same_host", "same_domain"])
+async def test_h2_confirmed_links_are_accepted(tmp_path: Path, link: str) -> None:
+    res = await _call(_sample_manifest(link=link), _make_settings(tmp_path), _call_adapter())
     assert res.status_code == 200
 
 

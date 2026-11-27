@@ -90,6 +90,7 @@ class ManifestEndpoint(BaseModel):
     source: str | None = None
     verified: bool = False
     checked_at: str | None = None
+    openapi_fallback: bool | None = None
 
 
 class ManifestOperation(BaseModel):
@@ -97,8 +98,9 @@ class ManifestOperation(BaseModel):
 
     Mirrors the entertao.com manifest contract: ``safety`` is one of read, compute, write,
     unknown, destructive, sensitive; ``completeness`` is complete or partial; and
-    ``auto_executable`` is entertao.com's own verdict. All of it is untrusted data that only
-    narrows what entertao-mcp will call automatically (see ``call_gamma_service``).
+    ``auto_executable`` is entertao.com's own verdict (missing means false). ``source`` selects the
+    endpoint and the applicable access entries. All of it is untrusted data that only narrows what
+    entertao-mcp will call automatically (see ``call_gamma_service``).
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -107,6 +109,7 @@ class ManifestOperation(BaseModel):
     method: str
     path: str
     summary: str | None = None
+    source: str | None = None
     safety: str | None = Field(default=None, validation_alias=AliasChoices("safety", "safety_class"))
     completeness: str | None = None
     auto_executable: bool | None = None

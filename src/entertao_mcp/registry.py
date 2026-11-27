@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 from . import __version__
 from .config import DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_REGISTRY_BASE_URL, MAX_RESPONSE_BYTES
+from .contract import API_ENDPOINT_KINDS
 from .models import (
     AccessOptionSummary,
     CompareItem,
@@ -81,11 +82,11 @@ def is_uuid(value: str) -> bool:
 
 
 def _extract_https_hosts(endpoints: list[ManifestEndpoint]) -> list[str]:
-    """Return unique lowercase hostnames from verified HTTPS API/OpenAPI manifest endpoints."""
+    """Return unique lowercase hostnames from verified HTTPS API manifest endpoints."""
     hosts: list[str] = []
     seen: set[str] = set()
     for ep in endpoints:
-        if not ep.verified or ep.kind not in {"api", "openapi"}:
+        if not ep.verified or ep.kind not in API_ENDPOINT_KINDS:
             continue
         parsed = urlparse(ep.url)
         if parsed.scheme.lower() == "https" and parsed.hostname:

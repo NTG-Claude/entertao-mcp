@@ -14,13 +14,16 @@ from urllib.parse import unquote, urlparse
 import httpcore
 import httpx
 
-from .models import ServiceManifest
+from .contract import join_operation_url, manifest_operation_endpoints
+from .models import ManifestEndpoint, ServiceManifest
 
 ResolverFn = Callable[[str, int], list[str]]
 
 _BLOCKED_HOSTNAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"})
 _BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+# Deprecated IPv6 site-local range: not reported as private by ``ipaddress``, but never a public target.
+_SITE_LOCAL_NETWORK = ipaddress.ip_network("fec0::/10")
 _DEFAULT_ALLOWED_PORTS = frozenset({443})
 
 # Bittensor uses the generic Substrate SS58 network prefix 42 (addresses start with "5").
@@ -117,6 +120,8 @@ def is_forbidden_ip(ip_str: str) -> bool:
         addr = addr.ipv4_mapped
 
     if isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NETWORK:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr in _SITE_LOCAL_NETWORK:
         return True
 
     return (
@@ -219,6 +224,7 @@ async def resolve_provider_target_async(
     manifest: ServiceManifest,
     path: str,
     *,
+    source: str | None = None,
     resolver: ResolverFn | None = None,
     allowed_ports: Iterable[int] = _DEFAULT_ALLOWED_PORTS,
 ) -> tuple[str, str, list[str]]:
@@ -227,12 +233,13 @@ async def resolve_provider_target_async(
         resolve_provider_target,
         manifest,
         path,
+        source=source,
         resolver=resolver,
         allowed_ports=allowed_ports,
     )
 
 
-def _validate_path_segments(path: str) -> None:
+def validate_request_path(path: str) -> None:
     if not path or not path.startswith("/"):
         raise SSRFBlockedError("Request path must start with '/'.")
     if _has_control_or_whitespace(path) or "#" in path or "\\" in path:
@@ -259,48 +266,53 @@ def _validate_path_segments(path: str) -> None:
         candidate = decoded
 
 
+def select_provider_endpoint(manifest: ServiceManifest, source: str | None) -> ManifestEndpoint | None:
+    """First verified HTTPS endpoint among those backing an operation with this ``source`` (``None`` if none)."""
+    for ep in manifest_operation_endpoints(manifest.endpoints, source):
+        if ep.verified and urlparse(ep.url).scheme.lower() == "https":
+            return ep
+    return None
+
+
+def provider_url(base_url: str, path: str) -> str:
+    """Endpoint base URL plus request path; a query is kept unchanged."""
+    path_only, separator, query = path.partition("?")
+    return f"{join_operation_url(base_url, path_only)}{separator}{query}"
+
+
 def resolve_provider_target(
     manifest: ServiceManifest,
     path: str,
     *,
+    source: str | None = None,
     resolver: ResolverFn | None = None,
     allowed_ports: Iterable[int] = _DEFAULT_ALLOWED_PORTS,
 ) -> tuple[str, str, list[str]]:
     """Build and SSRF-validate the full provider URL and canonical signed request target.
 
-    Requires at least one **verified** HTTPS API/OpenAPI endpoint in the manifest.
+    ``source`` is the source of the documented operation and selects the eligible endpoints;
+    at least one of them must be a **verified** HTTPS API endpoint.
     Returns ``(full_url, request_target, resolved_ips)`` where ``request_target`` matches
     the exact wire ``raw_path`` sent by ``httpx`` for ``btauth/1`` signing.
     """
-    _validate_path_segments(path)
+    validate_request_path(path)
 
-    verified_https_api_endpoints = [
-        ep
-        for ep in manifest.endpoints
-        if ep.verified and urlparse(ep.url).scheme.lower() == "https" and ep.kind in {"api", "openapi"}
-    ]
-    if not verified_https_api_endpoints:
+    endpoint = select_provider_endpoint(manifest, source)
+    if endpoint is None:
         raise SSRFBlockedError(
-            f"Service {manifest.service_id!r} has no verified HTTPS API/OpenAPI endpoints in its manifest."
+            f"Service {manifest.service_id!r} has no verified HTTPS API/OpenAPI endpoint in its manifest "
+            f"for operation source {source!r}."
         )
 
-    base_url = verified_https_api_endpoints[0].url.rstrip("/")
-    parsed_base = urlparse(base_url)
+    parsed_base = urlparse(endpoint.url.rstrip("/"))
     if parsed_base.query or parsed_base.fragment:
         raise SSRFBlockedError("Manifest endpoint base URL must not contain query or fragment components.")
 
     base_path = parsed_base.path.rstrip("/")
     if base_path:
-        _validate_path_segments(base_path)
+        validate_request_path(base_path)
 
-    path_only = path.split("?", 1)[0]
-    # Avoid double-prefixing if caller already included base_path
-    if base_path and not path_only.startswith(base_path + "/") and path_only != base_path:
-        request_target = f"{base_path}{path}"
-    else:
-        request_target = path
-
-    full_url = f"{parsed_base.scheme}://{parsed_base.netloc}{request_target}"
+    full_url = provider_url(endpoint.url, path)
     validated_url, resolved_ips = validate_provider_url(
         full_url,
         allowed_hosts=manifest.allowed_https_hosts,

@@ -1,5 +1,8 @@
 # entertao-mcp
 
+> **Looking for the cross-platform local MCP (Windows, macOS, Linux, API keys, x402, native `btauth/1`)?** Run `npx -y @entertao/mcp` (Node 22+).  
+> This Python package (`uvx entertao-mcp`) is the **Bittensor Gamma / `btcli` funding specialist** for Linux, macOS, and WSL.
+
 Local, non-custodial Python MCP server connecting AI agents (Claude Code, Cursor, etc.) to the [`entertao.com`](https://entertao.com) service registry with local, Just-in-Time (JIT) Bittensor Gamma payments.
 
 - **Strict separation:** `entertao.com` is used strictly for read-only service discovery and OpenAPI/Access manifests. All wallet signing (`btauth/1`), `mint_gamma` transactions, and provider API calls happen **100% locally** on your machine. Nothing (keys, signatures, request bodies, payments) is ever sent to `entertao.com`.

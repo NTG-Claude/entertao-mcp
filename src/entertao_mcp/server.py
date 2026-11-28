@@ -256,8 +256,16 @@ async def call_gamma_service(
     return await _run_sanitized(_impl)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     """Run the entertao-mcp stdio server."""
+    import sys
+
+    from . import __version__
+
+    args = sys.argv[1:] if argv is None else argv
+    if args in (["--version"], ["-V"]):
+        print(f"entertao-mcp (python) {__version__}")
+        return
     mcp.run()
 
 

@@ -1,6 +1,6 @@
 [project]
 name = "entertao-mcp"
-version = "0.2.2"
+version = "0.2.3"
 description = "Local, non-custodial Bittensor Gamma MCP server connecting AI agents to the entertao.com service registry."
 readme = "README.md"
 license = "MIT"
